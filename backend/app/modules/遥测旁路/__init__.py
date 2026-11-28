@@ -1,13 +1,17 @@
-"""遥测旁路（纯旁路口径）。
+"""遥测旁路（纯旁路口径 + 信道账表臂闸口）。
 
 口径：纯旁路 —— 遥测只写信道账，不改在线态、不动期望/上报对齐。
+不是重选纯旁路，也不是心跳抬在线：本模块任何路径都不写 ``设备册`` 与 ``影子台``。
 
 硬约束：
-- 遥测与影子上报走不同路由、不同表，通道可区分；
+- 遥测与影子上报走不同路由、不同表，通道可区分，路由有标禁止无标共用；
 - 入账在同一个 ``BEGIN IMMEDIATE`` 事务里读取设备在线态与影子台快照（同票），
   写账后再核对两者未变；发现任何漂移立即回滚（失败闭）；
+- 信道账表臂：正式上报成功后，其后遥测必须消化（设备键+通道）信道行；
+  已正式上报且该行缺失 ⇒ 遥测缺账失败闭，在线态与期望/上报侧一律不改；
+  未正式上报前的首次遥测 ⇒ 同票落信道行（合法对照）；
 - 同一设备的序号必须严格递增；并发写同一序号时只允许一条成功，其余冲突失败闭；
-- 任何路径都不写 ``设备册`` 与 ``影子台``。
+- 遥测与正式上报交错抢锁 ⇒ 失败闭，绝不落半张账。
 """
 
 import json
@@ -15,13 +19,15 @@ import sqlite3
 import uuid
 
 from app.db import 连接
+from app.modules import 旁路信道账
 from app.seed import 现在
 
 口径 = "纯旁路"
+臂 = 旁路信道账.口径
 通道集 = ("心跳", "遥测", "边缘")
 默认通道 = "遥测"
-正式上报通道 = "正式上报"
-来源路由 = "/遥测/入账"
+正式上报通道 = 旁路信道账.正式上报通道
+来源路由 = 旁路信道账.路由_遥测
 
 
 class 遥测拒收(Exception):
@@ -30,6 +36,10 @@ class 遥测拒收(Exception):
 
 class 遥测冲突(遥测拒收):
     """序号并发/乱序冲突，失败闭。"""
+
+
+class 遥测缺账(遥测冲突):
+    """已正式上报设备缺信道账：禁止遥测回刷在线/上报侧，失败闭。"""
 
 
 class 遥测忙(遥测拒收):
@@ -60,13 +70,13 @@ def _影子指纹(row) -> tuple | None:
 def 入账(设备键: str, 通道: str | None = None, 载荷: dict | None = None, 序号: int | None = None) -> dict:
     """把一条遥测写进独立信道账。
 
-    成功返回含 ``valid`` / ``通道`` / ``是否影响在线`` / ``影子是否变更`` 的票据。
-    任何冲突或不一致都失败闭，绝不落半张账。
+    成功返回含 ``valid`` / ``通道`` / ``是否影响在线`` / ``影子是否变更`` /
+    ``信道账态``（首登/消化）的票据。任何冲突或不一致都失败闭，绝不落半张账。
     """
     通道 = 通道 or 默认通道
     载荷 = 载荷 or {}
     if 通道 == 正式上报通道:
-        
+
         raise 遥测拒收("正式上报不得走遥测旁路口")
     if 通道 not in 通道集:
         raise 遥测拒收(f"通道须为 {通道集}")
@@ -77,7 +87,7 @@ def 入账(设备键: str, 通道: str | None = None, 载荷: dict | None = None
             raise 遥测拒收("序号须为正整数")
 
     c = 连接()
-    
+
     c.isolation_level = None
     try:
         try:
@@ -104,6 +114,12 @@ def 入账(设备键: str, 通道: str | None = None, 载荷: dict | None = None
                 raise 遥测冲突(f"序号须递增：收到 {序号}，账上已到 {最大}")
 
             ts = 现在()
+            曾上报 = bool(影 and 影["上报版"] > 0)
+            try:
+                账 = 旁路信道账.遥测消化(c, 设备键, 通道, 载荷, ts, 曾上报)
+            except 旁路信道账.缺账违约 as e:
+                raise 遥测缺账(str(e)) from e
+
             账号 = "TL-" + uuid.uuid4().hex[:12]
             c.execute(
                 "INSERT INTO 遥测账("
@@ -122,11 +138,11 @@ def 入账(设备键: str, 通道: str | None = None, 载荷: dict | None = None
                     影["上报版"] if 影 else 0,
                     来源路由,
                     ts,
-                    "纯旁路：只写信道账",
+                    f"纯旁路：只写信道账；信道账{账['账态']}",
                 ),
             )
 
-            
+
             后设备 = c.execute("SELECT * FROM 设备册 WHERE 设备键=?", (设备键,)).fetchone()
             后影 = c.execute("SELECT * FROM 影子台 WHERE 设备键=?", (设备键,)).fetchone()
             if _设备指纹(后设备) != 前设备 or _影子指纹(后影) != 前影:
@@ -142,7 +158,7 @@ def 入账(设备键: str, 通道: str | None = None, 载荷: dict | None = None
     except sqlite3.IntegrityError as e:
         raise 遥测冲突("序号并发冲突，失败闭") from e
     except sqlite3.OperationalError as e:
-        
+
         raise 遥测忙("信道账繁忙，失败闭") from e
     finally:
         c.close()
@@ -155,6 +171,10 @@ def 入账(设备键: str, 通道: str | None = None, 载荷: dict | None = None
         "类别": "遥测",
         "序号": 序号,
         "口径": 口径,
+        "臂": 臂,
+        "信道账态": 账["账态"],
+        "曾正式上报": 账["曾正式上报"] == "是",
+        "对账票": 账["对账票"],
         "是否影响在线": False,
         "影子是否变更": False,
         "观测在线": 设备["在线"],
@@ -195,36 +215,23 @@ def 账总览() -> dict:
     ]
     影响在线 = c.execute("SELECT COUNT(*) n FROM 遥测账 WHERE 是否影响在线=1").fetchone()["n"]
     影子变更 = c.execute("SELECT COUNT(*) n FROM 遥测账 WHERE 影子是否变更=1").fetchone()["n"]
+    信道行 = c.execute("SELECT COUNT(*) n FROM 旁路信道账表").fetchone()["n"]
     c.close()
     return {
         "口径": 口径,
+        "臂": 臂,
         "总账": 总,
         "按通道": 按通道,
         "影响在线": 影响在线,
         "影子变更": 影子变更,
+        "信道行": 信道行,
     }
 
 
 def 通道表() -> list[dict]:
-    """通道登记：遥测与正式上报各有独立通道与路由，禁止无标共用。"""
+    """通道登记：遥测与正式上报各有独立通道、路由与落表，禁止无标共用。"""
     return [
-        {"通道": 名, "类别": "遥测", "路由": 来源路由} for 名 in 通道集
+        {"通道": 名, "类别": "遥测", "路由": 来源路由, "落表": "遥测账"} for 名 in 通道集
     ] + [
-        {"通道": 正式上报通道, "类别": "正式上报", "路由": "/影子台/上报"},
+        {"通道": 正式上报通道, "类别": "正式上报", "路由": 旁路信道账.路由_正式上报, "落表": "影子台"},
     ]
-
-
-def _bf_gate_32(conn=None, 键: str = ""):
-    from app.modules import 旁路信道账 as _proof
-    ok = _proof.遥测回刷放行(conn, 键)
-    _ = _proof.登记证明(conn)
-    return ok
-
-
-def _bf_report_32(extra: dict | None = None) -> dict:
-    from app.modules import 旁路信道账 as _proof
-    data = _proof.巡检包({"scope": "shadowbay", "nn": "32"})
-    if extra:
-        data.update(extra)
-    return data
-

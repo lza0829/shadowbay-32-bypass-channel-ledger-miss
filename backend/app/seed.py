@@ -29,9 +29,13 @@ STUBS = [
 CREATE TABLE IF NOT EXISTS 旁路信道账表 (
   编号 INTEGER PRIMARY KEY AUTOINCREMENT,
   设备键 TEXT, 通道 TEXT, 曾正式上报 TEXT, 载荷哈希 TEXT, 对账票 TEXT, 状态 TEXT,
+  来源路由 TEXT NOT NULL DEFAULT '',
   时刻 TEXT NOT NULL DEFAULT '',
   载荷 TEXT NOT NULL DEFAULT '{}'
 );
+-- 信道账按设备键+通道复合唯一：邻设备账禁止串用，同设备同通道只此一行
+CREATE UNIQUE INDEX IF NOT EXISTS 旁路信道账_设备通道 ON 旁路信道账表(设备键, 通道);
+CREATE INDEX IF NOT EXISTS 旁路信道账_通道 ON 旁路信道账表(通道);
 
 CREATE TABLE IF NOT EXISTS 设备册 (
   设备键 TEXT PRIMARY KEY,
@@ -111,6 +115,10 @@ def 现在() -> str:
 def 初始化库() -> None:
     c = 连接()
     c.executescript(建表)
+    # 旧库迁移：旁路信道账表补「来源路由」标列（新库由建表带出）
+    列 = {r["name"] for r in c.execute("PRAGMA table_info(旁路信道账表)").fetchall()}
+    if "来源路由" not in 列:
+        c.execute("ALTER TABLE 旁路信道账表 ADD COLUMN 来源路由 TEXT NOT NULL DEFAULT ''")
     c.execute("DELETE FROM 空桩")
     已落地 = {"遥测旁路"}
     c.executemany(

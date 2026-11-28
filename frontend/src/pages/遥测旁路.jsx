@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { get, post } from "../api.js";
 
-const 通道全 = ["", "遥测", "心跳", "边缘", "正式上报"];
+// 遥测账只含遥测通道；正式上报走影子台另一条路由，其信道行见「旁路信道监视」页。
+const 通道全 = ["", "遥测", "心跳", "边缘"];
 
 export default function 遥测旁路() {
   const [rows, setRows] = useState([]);
@@ -27,6 +28,7 @@ export default function 遥测旁路() {
       <h2 className="题">遥测旁路</h2>
       <p className="述">
         纯旁路口径：遥测只写信道账，不改在线态、不动期望/上报对齐。遥测与正式上报分路由、分表；通道可筛。
+        正式上报不落本账，其信道行请到「旁路信道监视」页核对。
       </p>
 
       <div className="行">

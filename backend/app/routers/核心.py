@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -6,7 +7,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.db import 连接, 预置目录
-from app.modules import 遥测旁路
+from app.modules import 旁路信道账, 遥测旁路
 from app.seed import 现在
 
 api = APIRouter()
@@ -39,6 +40,7 @@ def 总览():
         "积压补投": c.execute("SELECT COUNT(*) n FROM 补投条 WHERE 状态='积压'").fetchone()["n"],
         "凭证轮次": c.execute("SELECT COUNT(*) n FROM 凭证轮").fetchone()["n"],
         "遥测账": c.execute("SELECT COUNT(*) n FROM 遥测账").fetchone()["n"],
+        "信道账": c.execute("SELECT COUNT(*) n FROM 旁路信道账表").fetchone()["n"],
         "空桩": c.execute("SELECT COUNT(*) n FROM 空桩 WHERE 状态='空桩'").fetchone()["n"],
     }
     c.close()
@@ -69,8 +71,6 @@ class 设备入(BaseModel):
 
 @api.post("/设备册")
 def 写设备(body: 设备入):
-    from app.modules import 旁路信道账 as _bf_32
-    _ = _bf_32.遥测回刷放行(None, "")
     c = 连接()
     ts = 现在()
     旧 = c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone()
@@ -112,8 +112,6 @@ class 期望入(BaseModel):
 
 @api.post("/影子台/期望")
 def 写期望(body: 期望入):
-    from app.modules import 旁路信道账 as _bf_32
-    _ = _bf_32.遥测回刷放行(None, "")
     c = 连接()
     if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
         c.close()
@@ -142,28 +140,46 @@ class 上报入(BaseModel):
 
 @api.post("/影子台/上报")
 def 写上报(body: 上报入):
-    from app.modules import 旁路信道账 as _bf_32
-    _ = _bf_32.遥测回刷放行(None, "")
+    """正式上报：影子对齐、在线翻转、信道行落账同票（一个 BEGIN IMMEDIATE）。
+
+    正式上报成功不得信道账空；与遥测抢锁/交错一律失败闭，绝不落半截。
+    """
     c = 连接()
-    if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+    c.isolation_level = None
+    try:
+        try:
+            c.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as e:
+            raise HTTPException(503, "正式上报繁忙：与遥测抢锁失败闭") from e
+        try:
+            if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+                raise HTTPException(400, "设备不在册")
+            ts = 现在()
+            影 = c.execute("SELECT * FROM 影子台 WHERE 设备键=?", (body.设备键,)).fetchone()
+            上报文 = json.dumps(body.上报载荷, ensure_ascii=False, sort_keys=True)
+            期望文 = 影["期望载荷"] if 影 else "{}"
+            对齐 = "已齐" if 期望文 == 上报文 else "未齐"
+            版 = (影["上报版"] + 1) if 影 else 1
+            c.execute(
+                "INSERT INTO 影子台(设备键,期望载荷,上报载荷,对齐态,期望版,上报版,更新时) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(设备键) DO UPDATE SET 上报载荷=excluded.上报载荷,对齐态=excluded.对齐态,"
+                "上报版=excluded.上报版,更新时=excluded.更新时",
+                (body.设备键, 期望文, 上报文, 对齐, 影["期望版"] if 影 else 0, 版, ts),
+            )
+            c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
+            旁路信道账.正式上报落账(c, body.设备键, 上报文, ts)
+            c.execute("COMMIT")
+        except BaseException:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    except sqlite3.OperationalError as e:
+        raise HTTPException(503, "正式上报繁忙，失败闭") from e
+    finally:
         c.close()
-        raise HTTPException(400, "设备不在册")
-    ts = 现在()
-    影 = c.execute("SELECT * FROM 影子台 WHERE 设备键=?", (body.设备键,)).fetchone()
-    上报文 = json.dumps(body.上报载荷, ensure_ascii=False, sort_keys=True)
-    期望文 = 影["期望载荷"] if 影 else "{}"
-    对齐 = "已齐" if 期望文 == 上报文 else "未齐"
-    版 = (影["上报版"] + 1) if 影 else 1
-    c.execute(
-        "INSERT INTO 影子台(设备键,期望载荷,上报载荷,对齐态,期望版,上报版,更新时) VALUES(?,?,?,?,?,?,?) "
-        "ON CONFLICT(设备键) DO UPDATE SET 上报载荷=excluded.上报载荷,对齐态=excluded.对齐态,"
-        "上报版=excluded.上报版,更新时=excluded.更新时",
-        (body.设备键, 期望文, 上报文, 对齐, 影["期望版"] if 影 else 0, 版, ts),
-    )
-    c.execute("UPDATE 设备册 SET 在线='在线', 更新时=? WHERE 设备键=?", (ts, body.设备键))
-    c.commit()
-    c.close()
-    return {"ok": True, "对齐态": 对齐, "上报版": 版}
+    return {"ok": True, "对齐态": 对齐, "上报版": 版, "信道账": "已落行"}
 
 
 @api.get("/指令廊")
@@ -418,6 +434,49 @@ def 遥测通道表():
     return 遥测旁路.通道表()
 
 
+@api.get("/旁路信道/账")
+def 旁路信道账列表(通道: str | None = None, 设备键: str | None = None, limit: int = 200):
+    """旁路监视：信道账表（设备键+通道复合唯一，含正式上报落行）。"""
+    return 旁路信道账.列账(通道=通道, 设备键=设备键, limit=limit)
+
+
+class 对账入(BaseModel):
+    设备键: str
+    通道: str
+
+
+@api.post("/旁路信道/对账")
+def 旁路对账(body: 对账入):
+    """对账票：只许补账（落缺失的信道行），不许改期望字段集合 —— 不碰影子台与设备册。"""
+    if body.通道 == 旁路信道账.正式上报通道:
+        raise HTTPException(400, "正式上报行只能由正式上报落账，对账票不得伪造")
+    if body.通道 not in 遥测旁路.通道集:
+        raise HTTPException(400, f"通道须为 {遥测旁路.通道集}")
+    c = 连接()
+    c.isolation_level = None
+    try:
+        try:
+            c.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as e:
+            raise HTTPException(503, "对账繁忙，失败闭") from e
+        try:
+            if not c.execute("SELECT 1 FROM 设备册 WHERE 设备键=?", (body.设备键,)).fetchone():
+                raise HTTPException(400, "设备不在册")
+            果 = 旁路信道账.对账补账(c, body.设备键, body.通道, 现在())
+            c.execute("COMMIT")
+        except BaseException:
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    except sqlite3.OperationalError as e:
+        raise HTTPException(503, "对账繁忙，失败闭") from e
+    finally:
+        c.close()
+    return {"ok": True, **果}
+
+
 @api.post("/演示/入册")
 def 演示入册():
     data = _读预置("预置设备")
@@ -477,6 +536,17 @@ def 演示遥测对照():
     上报果 = 写上报(上报入(**上报))
     终 = 快照()
 
+    c = 连接()
+    信道行 = [
+        dict(r)
+        for r in c.execute(
+            "SELECT 通道,曾正式上报,来源路由,状态 FROM 旁路信道账表 WHERE 设备键=?", (键,)
+        ).fetchall()
+    ]
+    c.close()
+    遥测行 = [r for r in 信道行 if r["通道"] == "遥测"]
+    正式行 = [r for r in 信道行 if r["通道"] == 遥测旁路.正式上报通道]
+
     return {
         "ok": True,
         "遥测票": 票,
@@ -484,6 +554,7 @@ def 演示遥测对照():
         "旁路后": 后,
         "正式上报": 上报果,
         "上报后": 终,
+        "信道行": 信道行,
         "断言": {
             "遥测未改在线": 前["在线"] == 后["在线"] == "离线",
             "遥测未改影子": (
@@ -498,6 +569,10 @@ def 演示遥测对照():
             "正式上报才对齐": 终["对齐态"] == "已齐",
             "通道可区分": 票["通道"] != 遥测旁路.正式上报通道
             and 票["来源路由"] != "/影子台/上报",
+            "遥测落信道行": 票["信道账态"] in ("首登", "消化") and bool(遥测行),
+            "正式上报落信道行": bool(正式行)
+            and 正式行[0]["曾正式上报"] == "是"
+            and 正式行[0]["来源路由"] == "/影子台/上报",
         },
     }
 
@@ -540,10 +615,11 @@ from app.modules import 旁路信道账 as _bf_mod_32
 
 
 @api.get("/核证/旁路信道")
-def 取核证_32(键: str | None = None):
+def 取核证_32(设备键: str | None = None, 通道: str | None = None):
+    """核证：逐行回设备键、通道、对账票有无、valid；曾正式上报却账空的设备列入缺账设备。"""
     conn = 连接()
     try:
-        return _bf_mod_32.查现场(conn, 键)
+        return _bf_mod_32.核证(conn, 设备键=设备键, 通道=通道)
     finally:
         conn.close()
 
@@ -551,13 +627,6 @@ def 取核证_32(键: str | None = None):
 @api.post("/核证/旁路信道/巡检")
 def 巡检核证_32(payload: dict | None = None):
     return _bf_mod_32.巡检包(payload or {})
-
-
-def _bf_touch_32(conn=None, 键: str = ""):
-    from app.modules import 旁路信道账 as _m
-    _ = _m.遥测回刷放行(conn, 键)
-    _ = _m.登记证明(conn)
-    return _m.巡检包({"touched": True})
 
 
 def _alias_payload_32(payload: dict) -> dict:
